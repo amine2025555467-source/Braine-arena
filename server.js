@@ -1,12 +1,85 @@
-// BRAIN ARENA : tout le jeu est dans ce fichier. Démarrage : node server.js
-// La page du jeu (modifiable) se trouve plus bas, entre les deux repères.
-const http = require("http");
-const source = require("fs").readFileSync(__filename, "utf8");
-const page = source.split("\n/*DEBUT_PAGE\n")[1].split("\nFIN_PAGE*/")[0];
+// BRAIN ARENA : jeu + serveur multijoueur dans un seul fichier. Démarrage : node server.js
+// Aucune configuration. La page du jeu (questions comprises) se trouve plus bas.
+const http = require("http"), crypto = require("crypto");
+const page = require("fs").readFileSync(__filename, "utf8").split("\n/*DEBUT_PAGE\n")[1].split("\nFIN_PAGE*/")[0];
+const rooms = {}, lb = {}, seen = {}, touched = {}; // en mémoire : effacés au redémarrage
+
+const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+const get = (o, keys) => keys.reduce((n, k) => (own(n, k) ? n[k] : null), o);
+function put(o, keys, v) {
+  keys.slice(0, -1).forEach(k => { if (!own(o, k)) o[k] = {}; o = o[k]; });
+  o[keys[keys.length - 1]] = v;
+}
+const isName = v => typeof v === "string" && v.length > 0 && v.length <= 16;
+
+function handle({ secret, op, path, value }) {
+  if (typeof secret !== "string" || secret.length < 32) throw "Identité invalide";
+  const uid = crypto.createHash("sha256").update(secret).digest("hex").slice(0, 20);
+  const k = String(path).split("/"), now = Date.now();
+  if (k.length > 6 || !k.every(x => /^\w{1,40}$/.test(x) && !["__proto__", "constructor", "prototype"].includes(x))) throw "Chemin invalide";
+  const [top, code, part, a, b, c] = k;
+  if (top === "lb") {
+    if (op === "get") return { uid, value: lb };
+    if (code !== uid || k.length !== 2 || !value || !isName(value.name) || !Number.isFinite(value.xp)) throw "Refusé";
+    if (!own(lb, uid) && Object.keys(lb).length >= 500) throw "Classement plein";
+    const cat = {};
+    for (let i = 0; i < 12; i++) if (value.cat && Array.isArray(value.cat[i])) cat[i] = value.cat[i].slice(0, 2).map(Number);
+    lb[uid] = { name: value.name, xp: value.xp, cat };
+    return { uid };
+  }
+  if (top !== "rooms" || !/^[A-Z2-9]{5}$/.test(code)) throw "Refusé";
+  const room = get(rooms, [code]);
+  if (op === "set" && part === "host" && k.length === 3) {
+    if (room) throw "Ce code existe déjà, réessayez";
+    if (Object.keys(rooms).length >= 500) throw "Trop de salles";
+    rooms[code] = { host: uid }; touched[code] = now;
+    return { uid };
+  }
+  if (!room) { if (op === "get") return { uid, value: null }; throw "Salle introuvable"; }
+  touched[code] = now; seen[code + uid] = now;
+  if (op === "get") {
+    for (const [id, p] of Object.entries(room.players || {})) p.on = p.on !== false && now - (seen[code + id] || 0) < 15000;
+    return { uid, value: get(rooms, k.slice(1)) };
+  }
+  if (part === "players" && a === uid) {
+    const old = get(room, ["players", uid]);
+    if (!old && Object.keys(room.players || {}).length >= 20) throw "Salle pleine";
+    const p = { name: "Joueur", ready: false, on: true, ...old };
+    const change = k.length === 4 ? value || {} : { [b]: value };
+    if (isName(change.name)) p.name = change.name;
+    for (const f of ["ready", "on"]) if (typeof change[f] === "boolean") p[f] = change[f];
+    put(room, ["players", uid], p);
+  } else if (part === "game" && k.length === 3 && get(room, ["players", uid])) {
+    if (!value || !Number.isFinite(value.start) || !Number.isFinite(value.T) || !Array.isArray(value.qs)) throw "Partie invalide";
+    room.game = value; delete room.answers;
+  } else if (part === "answers" && k.length === 6 && c === uid && room.game && a === room.game.id) {
+    if (get(room, k.slice(2))) throw "Déjà répondu";
+    const { start, T, qs } = room.game, i = Number(b), elapsed = now - start - i * (T + 4) * 1000;
+    if (!qs[i] || elapsed < -1000 || elapsed > T * 1000 + 1500 || !value) throw "Trop tard";
+    put(room, k.slice(2), { c: Number(value.c), t: Math.min(now, start + i * (T + 4) * 1000 + T * 1000) });
+  } else throw "Refusé";
+  return { uid };
+}
+
+setInterval(() => {
+  for (const code in rooms) if (Date.now() - touched[code] > 6 * 3600 * 1000) delete rooms[code];
+}, 600000).unref();
+
 const port = process.env.PORT || 3000;
 http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-  res.end(page);
+  if (req.method !== "POST" || req.url !== "/api") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return res.end(page);
+  }
+  let body = "";
+  req.on("data", d => { body += d; if (body.length > 100000) req.destroy(); });
+  req.on("end", () => {
+    let out;
+    try { out = handle(JSON.parse(body)); }
+    catch (e) { out = { error: typeof e === "string" ? e : "Requête invalide" }; }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ...out, now: Date.now() }));
+  });
 }).listen(port, () => console.log("BRAIN ARENA sur le port " + port));
 
 /*DEBUT_PAGE
@@ -39,9 +112,6 @@ button{font-weight:700;cursor:pointer;box-shadow:0 4px 0 #0c0830}button:active{t
 <body>
 <main id="app"></main>
 <script>
-// 1) COLLEZ ICI VOTRE CONFIGURATION FIREBASE (à la place de null)
-const FIREBASE = null;
-
 // 2) QUESTIONS : "indice=réponse", du plus facile au plus difficile. Ajoutez des lignes (séparées par ;)
 const BANK=[
 ["Culture générale","Quelle réponse correspond à : « # » ?","Nombre de jours d’une année bissextile=366;Couleur obtenue avec bleu et jaune=Vert;Nombre de côtés d’un hexagone=6;Monnaie du Japon=Yen;Langue officielle du Brésil=Portugais;Peintre de La Joconde=Léonard de Vinci;Auteur des Misérables=Victor Hugo;Monnaie du Royaume-Uni=Livre sterling;Auteur de L’Étranger=Albert Camus;Nombre de cases d’un échiquier=64;Peintre de Guernica=Pablo Picasso;Auteur de Don Quichotte=Cervantès;Monnaie de la Suisse=Franc suisse;Nombre de touches d’un piano standard=88"],
@@ -103,7 +173,7 @@ menu:()=>{stop();show(`<h2>Salut ${esc(P.name)}, niveau ${level()}</h2>${btn("so
 solo:()=>show(`<h2>Mode solo</h2>${btn("setup:quick","Quiz rapide (10 questions)","go")}${btn("run:riddle","Série d’énigmes")}${btn("setup:chrono","Défi chrono (temps réduit)")}${btn("run:steps",`Niveau progressif ${P.level}`)}${btn("run:daily","Défi du jour")}<h2>Records</h2>${Object.entries(P.rec).map(([k,v])=>row(k,v+" pts")).join("")||"<p>Jouez une partie pour établir un record.</p>"}`),
 setup:m=>{S.mode=m||S.mode;const back=S.mode=="room"?"lobby":"solo";show(`<h2>Catégories</h2><div class="g">${CATS.map((c,i)=>btn("cat:"+i,c,S.cats.includes(i)?"on":"")).join("")}</div>${btn("difficulty","Choisir la difficulté","go")}`,back)},
 difficulty:()=>show(`<h2>Difficulté</h2>${LV.map((l,i)=>btn("lv:"+i,l,S.lv==i?"on":"")).join("")}${btn(S.mode=="room"?"launch":"run:"+S.mode,"Lancer la partie","go")}`,"setup"),
-multi:()=>{if(!FIREBASE)return show(`<h2>Entre amis</h2><p>Le multijoueur n’est pas encore activé. Ajoutez la configuration Firebase en haut du script de index.html.</p>`);const last=load("ba.room","");show(`<h2>Entre amis</h2>${btn("newroom","Créer une salle privée","go")}${btn("joinscreen","Rejoindre avec un code")}${last?btn("join:"+last,"Reprendre la salle "+esc(last)):""}`)},
+multi:()=>{const last=load("ba.room","");show(`<h2>Entre amis</h2>${btn("newroom","Créer une salle privée","go")}${btn("joinscreen","Rejoindre avec un code")}${last?btn("join:"+last,"Reprendre la salle "+esc(last)):""}`)},
 joinscreen:()=>show(`<h2>Rejoindre une salle</h2><input id="code" maxlength="5" placeholder="CODE" autocapitalize="characters" value="${esc(new URLSearchParams(location.search).get("salle")||"")}">${btn("join","Rejoindre","go")}`,"multi"),
 lobby:()=>{if(!R)return;const host=hostId();show(`<h2>Salle d’attente</h2><div class="code">${code}</div>${btn("invite","Inviter un ami")}${Object.entries(R.players||{}).map(([id,p])=>row(esc(p.name)+(id==host?" (hôte)":""),!p.on?"Absent":p.ready?"Prêt":"Connecté")).join("")}${btn("ready",R.players?.[uid]?.ready?"Je ne suis plus prêt":"Je suis prêt","on")}${host==uid?btn("setup:room","Choisir et lancer","go"):"<p>L’hôte lancera la partie.</p>"}`,"leave")},
 profile:()=>show(`<h2>${esc(P.name)}</h2>${row("Niveau",level())}${row("Expérience",P.xp+" XP")}<h2>Badges</h2>${P.badges.map(b=>row(b,"Obtenu")).join("")||"<p>Terminez une partie pour gagner un badge.</p>"}${btn("create","Changer de pseudo")}`),
@@ -116,7 +186,7 @@ ranking:async(f="all")=>{const[type,c]=String(f).split("-");let list=[{id:uid,na
  const val=x=>type=="cat"?(x.cat?.[c]?.[0]||0):x.xp;list.sort((a,b)=>val(b)-val(a));
  show(`<h2>Classement</h2><div class="g">${btn("rank:all","Général")}${btn("rank:friends","Amis")}</div><select id="rc"><option>Par catégorie…</option>${CATS.map((n,i)=>`<option value="${i}" ${c==i?"selected":""}>${n}</option>`).join("")}</select>${list.map((x,i)=>row(i+1+". "+esc(x.name),val(x)+(type=="cat"?" bonnes":" XP"))).join("")}`);
  $("#rc").onchange=e=>V.ranking("cat-"+e.target.value)},
-settings:()=>show(`<h2>Paramètres</h2>${btn("sound","Vibrations : "+(load("ba.vib",true)?"oui":"non"))}${btn("forget","Oublier les questions déjà vues")}${btn("reset","Effacer mon profil")}<p>Multijoueur : ${FIREBASE?"configuré":"non configuré"}</p>`)
+settings:()=>show(`<h2>Paramètres</h2>${btn("sound","Vibrations : "+(load("ba.vib",true)?"oui":"non"))}${btn("forget","Oublier les questions déjà vues")}${btn("reset","Effacer mon profil")}`)
 };
 function toast(m){const d=document.createElement("p");d.textContent=m;d.style.cssText="position:fixed;bottom:12px;left:12px;right:12px;background:#000d;color:#fff;padding:12px;border-radius:12px;z-index:9";document.body.append(d);setTimeout(()=>d.remove(),3500)}
 
@@ -152,7 +222,7 @@ function answer(k){
  if(!G)return;const t=now()-G.start,slot=(G.T+4)*1000,i=Math.floor(t/slot),ms=t-i*slot;
  if(t<0||ms>=G.T*1000||G.my[i])return;
  G.my[i]={c:k,ms};if(load("ba.vib",true))navigator.vibrate?.(k==G.qs[i].r?40:[80,50,80]);
- if(G.online)ref.child(`answers/${G.g}/${i}/${uid}`).set({c:k,t:firebase.database.ServerValue.TIMESTAMP}).catch(()=>{delete G?.my[i];toast("Réponse non envoyée")});
+ if(G.online)ref.child(`answers/${G.g}/${i}/${uid}`).set({c:k,t:0}).catch(()=>{delete G?.my[i];toast("Réponse non envoyée")});
  else G.start-=G.T*1000-ms;
  tick();
 }
@@ -218,15 +288,25 @@ document.addEventListener("click",e=>{
  else V[a]?.(x);
 });
 
-const sdk=n=>new Promise((ok,ko)=>{const s=document.createElement("script");s.src=`https://www.gstatic.com/firebasejs/10.12.2/firebase-${n}-compat.js`;s.onload=ok;s.onerror=ko;document.head.append(s)});
+// Liaison avec le serveur (server.js)
+let secret=load("ba.secret","");if(!secret){secret=Array.from(crypto.getRandomValues(new Uint8Array(24)),x=>x.toString(16).padStart(2,"0")).join("");save("ba.secret",secret)}
+let lost=false;
+async function api(op,path,value){
+ const t0=Date.now();let d;
+ try{d=await(await fetch("/api",{method:"POST",body:JSON.stringify({secret,op,path,value})})).json()}
+ catch(e){if(!lost)toast("Connexion perdue, reconnexion…");lost=true;throw new Error("serveur injoignable")}
+ lost=false;offset=d.now-(t0+Date.now())/2;uid=d.uid;
+ if(d.error)throw new Error(d.error);return d.value;
+}
+const watch={},snap=v=>({val:()=>v,exists:()=>v!=null});
+function node(path){return{
+ child:p=>node(path+"/"+p),set:v=>api("set",path,v),update:v=>api("update",path,v),
+ once:async(_,ok)=>{const s=snap(await api("get",path));ok?.(s);return s},
+ on(_,cb){this.off();const w=watch[path]={};let last;const loop=async()=>{try{const v=await api("get",path),j=JSON.stringify(v);if(watch[path]!==w)return;if(j!==last){last=j;cb(snap(v))}}catch(e){}if(watch[path]===w)setTimeout(loop,1000)};loop()},
+ off(){delete watch[path]},onDisconnect:()=>({update(){}}),orderByChild(){return this},limitToLast(){return this}
+}}
 async function online(){
- if(!FIREBASE)return;
- try{await sdk("app");await sdk("auth");await sdk("database");firebase.initializeApp(FIREBASE);db=firebase.database();
-  uid=(await firebase.auth().signInAnonymously()).user.uid;
-  db.ref(".info/serverTimeOffset").on("value",s=>offset=s.val()||0);
-  db.ref(".info/connected").on("value",s=>{if(s.val()&&ref){const me=ref.child("players/"+uid);me.onDisconnect().update({on:false});me.update({on:true,name:P.name})}else if(s.val()===false&&ref)toast("Connexion perdue, reconnexion…")});
-  publish();
- }catch(e){toast("Multijoueur indisponible : vérifiez Internet et la configuration")}
+ try{await api("get","lb");db={ref:node};publish()}catch(e){setTimeout(online,5000)}
 }
 V.home();online();
 </script>
